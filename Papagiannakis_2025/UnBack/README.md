@@ -8,22 +8,11 @@ This repository includes methods for subtracting the background in fluorescence 
 
 This tile implementation is fast. A rolling window with a 1-pixel step would be an alternative, but a slower one.
 
-Two versions are included:
-
-| file | version | |
-|---|---|---|
-| `unback2.py` | **2** | same method and interface, with the changes listed in [What changed in version 2](#what-changed-in-version-2) |
-| `uneven_background_correction.py` | 1 | the original implementation, kept unchanged so earlier analyses can be reproduced |
-
-Other files:
-
-| file | |
+| File | Purpose |
 |---|---|
-| `nd2_to_array.py` | reads Nikon `.nd2` files into numpy arrays (single images, time-lapses, multiple positions and channels) |
-| `apply_background_correction_nisjobs.py` | batch example: background of every frame of every position of a NIS-Elements JOBS acquisition |
-| `test_uneven_background_correction.ipynb` | step-by-step example of version 1 |
-
----
+| `uneven_background_correction.py` | Background estimation and correction |
+| `nd2_to_array.py` | Nikon ND2 reader for single images, time series, positions and channels |
+| `test_uneven_background_correction.ipynb` | Worked example |
 
 ## Installation
 
@@ -31,15 +20,15 @@ Clone or download this repository and add its folder to the Python path.
 
 Requirements:
 - Python 3, `numpy`, `scipy`, `scikit-image`;
-- `matplotlib` for `show=True`;
+- `matplotlib` (imported by the correction module);
 - `pims` and `pims_nd2` for `nd2_to_array.py`.
 
-Tested with numpy 2.1, scipy 1.15 and scikit-image 0.25.
+The TIFF example also uses tifffile.
 
 ```python
 import sys
 sys.path.append(r'path/to/UnBack')
-import unback2 as bkg
+import uneven_background_correction as bkg
 ```
 
 ---
@@ -47,8 +36,8 @@ import unback2 as bkg
 ## How the background is estimated
 
 1. **Cells.** The cells are found in the phase-contrast image: `get_inverted_mask()` inverts it (cells are dark
-   in phase) and applies an Otsu threshold. In version 2, segmentation masks (e.g. Omnipose or Cellpose
-   labels) can be added with `cell_masks`.
+   in phase) and applies an Otsu threshold.
+
 2. **Margin.** Pixels within `dilation` px of a cell are left out. Bright cells are surrounded by a glow of
    out-of-focus and scattered light, which must not be counted as background. The pixels that remain are
    the cell-free pixels.
@@ -70,7 +59,7 @@ import unback2 as bkg
 import numpy as np
 import tifffile
 import nd2_to_array as ndtwo
-import unback2 as bkg
+import uneven_background_correction as bkg
 
 # TIF files
 phase_image = tifffile.imread('Point0000_ChannelTrans.tif').astype(float)
@@ -95,13 +84,7 @@ What element `[2]` of `nd2_to_array` holds depends on the acquisition:
 phase_mask = bkg.get_inverted_mask(phase_image)      # True = cell (dark core in phase contrast)
 ```
 
-If you have segmentation masks, pass them too. The Otsu mask finds only the dark core of each cell, about
-65 % of its pixels; the segmentation masks cover whole cells. The Otsu mask in turn also finds cells the
-segmentation missed.
 
-```python
-labels = tifffile.imread('Point0000_ChannelTrans_cp_masks.tif')   # e.g. Omnipose / Cellpose labels
-```
 
 Check the mask by eye:
 
@@ -113,12 +96,11 @@ plt.imshow(phase_image, cmap='gray'); plt.contour(phase_mask, [0.5], colors='r',
 ### 3. Subtract the background
 
 ```python
-corrected, subtracted, surface, excluded = bkg.back_sub(
+corrected, subtracted, surface = bkg.back_sub(
     fluor_image, phase_mask,
-    dilation=30,              # px around every cell left out of the background
+    dilation=15,              # px around every cell left out of the background
     estimation_step=128,      # px, side of the tiles
-    smoothing_sigma=100,      # px, smoothing of the tile medians
-    cell_masks=labels)        # optional
+    smoothing_sigma=60)       # px, smoothing of the tile medians
 ```
 
 | output | |
@@ -126,28 +108,23 @@ corrected, subtracted, surface, excluded = bkg.back_sub(
 | `corrected` `[0]` | background subtracted and divided by the flat-field profile (uneven excitation corrected) |
 | `subtracted` `[1]` | background subtracted |
 | `surface` `[2]` | the background surface (counts) |
-| `excluded` `[3]` | pixels left out of the background (True = cell, or within `dilation` px of one) |
 
 Which output to use:
 - `subtracted` when only the background has to go: segmentation, spot detection, intensities within a cell,
   ratios between compartments of the same cell.
 - `corrected` when absolute intensities are compared between cells in different parts of the field (e.g.
-  concentrations). This needs the right `camera_offset`; see [step 6](#6-flat-field-and-camera-offset).
+  concentrations). See [step 6](#6-flat-field-and-camera-offset).
 
 ### 4. Check the result
 
 ```python
-out = bkg.back_sub(fluor_image, phase_mask, cell_masks=labels, return_info=True, show=True)
-corrected, subtracted, surface, excluded, info = out
-
-residual = bkg.background_pixels(subtracted, excluded)
-print(np.median(residual))        # ~0 if the surface is right
-print(info['noise_sd'])           # pixel noise SD (e.g. for signal-to-noise ratios)
-print(info['n_empty_tiles'])      # tiles without enough cell-free pixels, filled in from their neighbours
-print(info['free_fraction'])      # fraction of the image used as background
+from scipy import ndimage
+excluded = ndimage.binary_dilation(phase_mask, iterations=15)
+free = ~excluded & (fluor_image != 0)
+print(np.nanmedian(subtracted[free]))  # near zero if the background is well estimated
 ```
 
-`show=True` plots the cell-free pixels, the surface and the corrected image.
+Use the same dilation setting as in the correction. With `show=True`, the function displays the dilated mask, tile medians, smoothed background, corrected image and background within the mask.
 
 ### 5. Choose the settings
 
@@ -155,7 +132,7 @@ print(info['free_fraction'])      # fraction of the image used as background
 
 ```python
 from scipy import ndimage
-cells = phase_mask | (labels > 0)
+cells = phase_mask
 dist = ndimage.distance_transform_edt(~cells)              # px to the nearest cell
 far = np.median(fluor_image[dist > 60])
 for a, b in [(1, 3), (3, 5), (5, 10), (10, 15), (15, 20), (20, 30), (30, 40), (40, 60)]:
@@ -173,18 +150,14 @@ for a, b in [(1, 3), (3, 5), (5, 10), (10, 15), (15, 20), (20, 30), (30, 40), (4
   - 30 px (63–77 % of the field cell-free, no empty tiles) was the better compromise.
 - The glow scales with the brightness of the cells, so the relative error is similar for dim cells, and dim
   signals need a smaller margin.
-- A margin that is too large in a crowded field leaves tiles without cell-free pixels. These are filled in
-  from their neighbours (`info['n_empty_tiles']`). If no tile has `min_pixels` left, `back_sub` raises an
-  error: use a smaller `dilation`.
+- An empty tile yields NaN, which can propagate during smoothing and normalization. Reduce the dilation or increase the tile size if this happens.
 
 **`estimation_step` and `smoothing_sigma`: how fast the background may change across the field.**
 - Large values follow only slow changes, such as uneven illumination, and are robust against local
   contamination.
 - Small values follow faster changes, but also the glow of dense groups of cells.
-- The defaults (128 px tiles, σ = 100 px) suit a 2048 × 2048 field.
-- The tile size doesn't have to divide the image size.
-
-**`min_pixels`** (default 50): cell-free pixels a tile needs for its median to count.
+- The defaults (128 px tiles, σ = 60 px) suit a 2048 × 2048 field.
+- Choose a tile size that divides both image dimensions, as specified in the original implementation.
 
 ### 6. Flat field and camera offset
 
@@ -193,20 +166,7 @@ Dividing by the surface corrects uneven excitation only if two things hold:
 - The camera offset is removed first. Most scientific cameras add a fixed offset, often 100 counts, to every
   pixel. It doesn't scale with the light, so it must not be part of the excitation profile.
 
-Measure the offset as the median of an image taken without light (shutter closed, same exposure and binning),
-or take it from the camera specification:
-
-```python
-camera_offset = np.median(dark_image)
-corrected = bkg.back_sub(fluor_image, phase_mask, cell_masks=labels, camera_offset=camera_offset)[0]
-```
-
-- The profile is `(surface − camera_offset)` divided by its median. Corrected intensities therefore stay on
-  the scale of the raw image and can be compared between images.
-- With `camera_offset=0`, the profile is flatter than the real excitation and the correction is too weak.
-- In a synthetic test (excitation 30 % lower in the corners, offset 100, identical cells), the spread of the
-  corrected cell intensities (IQR / median) was 0.048 with `camera_offset=0` and 0.012 with
-  `camera_offset=100`.
+The profile is the smoothed background divided by its maximum. A positive camera offset flattens this profile. If a dark offset has been measured at the same exposure and binning, subtract it from the floating-point fluorescence image before calling the function.
 
 To check whether the flat field helps in your images: cells sitting on a higher background should be brighter,
 and `corrected` should make the cells more alike than `subtracted` does. This is a weak test when cells differ a
@@ -214,7 +174,8 @@ lot among themselves.
 
 ```python
 from scipy.stats import spearmanr
-ids = np.unique(labels)[1:]
+labels = tifffile.imread('cell_labels.tif')  # integer cell IDs, zero for background
+ids = np.unique(labels[labels > 0])
 m_sub = ndimage.mean(subtracted, labels, ids)
 m_cor = ndimage.mean(corrected, labels, ids)
 s = ndimage.mean(surface, labels, ids)
@@ -224,26 +185,25 @@ print(spearmanr(m_sub, s)[0], spread(m_sub), spread(m_cor))   # rho > 0 and spre
 
 ### 7. Time-lapses and streams
 
-The cells barely move during a stream, so the mask is made once and every frame is corrected:
+If cells barely move during a stream, the mask is made once and every frame is corrected:
 
 ```python
 frames = ndtwo.nd2_to_array('Point0000_ChannelFITC_Seq0002.nd2')[2]       # {frame: image}
 phase_mask = bkg.get_inverted_mask(phase_image)
 
-subtracted_frames, noise = {}, {}
+subtracted_frames = {}
 for t, frame in frames.items():
-    out = bkg.back_sub(frame.astype(float), phase_mask, cell_masks=labels, return_info=True)
+    out = bkg.back_sub(frame.astype(float), phase_mask)
     subtracted_frames[t] = out[1]
-    noise[t] = out[4]['noise_sd']
 ```
 
-This takes about 2.7 s per 2048 × 2048 frame. For long streams where the background changes only in level
+For long streams where the background changes only in level
 (e.g. bleaching), not in shape, the surface can be estimated once on the mean image and shifted per frame:
 
 ```python
 mean_image = np.mean([f.astype(float) for f in frames.values()], axis=0)
-_, _, surface, excluded = bkg.back_sub(mean_image, phase_mask, cell_masks=labels)
-free = ~excluded
+_, _, surface = bkg.back_sub(mean_image, phase_mask)
+free = ~ndimage.binary_dilation(phase_mask, iterations=15) & (mean_image != 0)
 ref = np.median(mean_image[free])
 subtracted_frames = {t: f - (surface + np.median(f[free]) - ref) for t, f in frames.items()}
 ```
@@ -259,107 +219,13 @@ for pos in images:                                                       # {posi
 
 Channel names (`'Trans'`, `'mCherry'`, …) are those of the acquisition; see `channels`.
 
-### 9. Switching from version 1
+## Function reference
 
-```python
-import unback2 as bkg          # instead of: import uneven_background_correction as bkg
-```
+`back_sub(signal_image, phase_mask, dilation=15, estimation_step=128, smoothing_sigma=60, show=False)` returns the flat-field-corrected image, subtraction-only image and smoothed background surface, in that order.
 
-- **Same calls.** `back_sub(signal_image, phase_mask, dilation, estimation_step, smoothing_sigma, show)` keeps
-  its arguments and their order, so positional calls work unchanged. This includes
-  `apply_background_correction_nisjobs.py`, which passes `dilation=15` explicitly. Consider 30 for bright
-  signals.
-- **The `[0]` outputs change scale.** Version 2 normalises the flat field by the median instead of the
-  maximum. Values from versions 1 and 2 shouldn't be mixed: re-run all images when switching.
-- **The `[1]` outputs barely change.** Subtraction alone changes by less than 1 % for bright cells.
-- **Reproducing version 1.** `flat_norm='max', camera_offset=0` reproduces version 1, apart from the shape of
-  the margin. With the same excluded pixels, the result is identical.
-- **Noise.** For the background noise, use `info['noise_sd']` (`return_info=True`) instead of the SD of the
-  background pixels.
+`get_inverted_mask(phase_image)` thresholds the reciprocal phase image with Otsu’s method. Use nonzero phase intensities.
 
----
-
-## Reference
-
-### `unback2.py`
-
-`back_sub(signal_image, phase_mask=None, dilation=30, estimation_step=128, smoothing_sigma=100, show=False,
-cell_masks=None, camera_offset=0.0, flat_norm='median', min_pixels=50, return_info=False)`
-
-| parameter | default | meaning |
-|---|---|---|
-| `signal_image` | – | the fluorescence image (2-D) |
-| `phase_mask` | None | boolean cell mask, e.g. `get_inverted_mask(phase_image)` |
-| `cell_masks` | None | more cells to exclude: label image or boolean mask; at least one of `phase_mask` / `cell_masks` is needed |
-| `dilation` | 30 | px (Euclidean distance) around the cells left out of the background |
-| `estimation_step` | 128 | px, side of the square tiles |
-| `smoothing_sigma` | 100 | px, Gaussian smoothing of the tile medians (0: none, piecewise constant) |
-| `min_pixels` | 50 | cell-free pixels a tile needs to count |
-| `camera_offset` | 0 | counts the camera adds without light; removed from the flat-field profile only |
-| `flat_norm` | `'median'` | normalisation of the flat-field profile: `'median'`, or `'max'` (version 1) |
-| `show` | False | plot the cell-free pixels, the surface and the corrected image |
-| `return_info` | False | also return a dict of diagnostics |
-
-Returns `(corrected, subtracted, surface, excluded)`, plus `info` with `return_info=True`. The keys of `info`:
-- `noise_sd`: pixel noise SD, from differences of neighbouring cell-free pixels.
-- `background_median`: median of the surface.
-- `surface_min`, `surface_max`.
-- `flat_min`, `flat_max`: range of the flat-field profile.
-- `free_fraction`: fraction of the image that is cell-free.
-- `n_tiles`, `n_empty_tiles`.
-- `dilation`.
-
-| function | |
-|---|---|
-| `get_inverted_mask(phase_image)` | Otsu mask of the inverted phase image (True = cell) |
-| `cell_free_pixels(cells, dilation)` | True where a pixel is more than `dilation` px from every cell |
-| `tile_medians(image, free, step, min_pixels)` | median and number of cell-free pixels of every tile |
-| `cell_free_bkg_estimation(image, free, step, sigma, min_pixels)` | the background surface, plus the tile medians and counts |
-| `noise_sd(image, free)` | pixel noise SD: 1.4826 × MAD of neighbouring-pixel differences / √2 |
-| `background_pixels(corrected, excluded)` | the cell-free pixels of a corrected image |
-
-### `uneven_background_correction.py` (version 1)
-
-`back_sub(signal_image, phase_mask, dilation=15, estimation_step=128, smoothing_sigma=60, show=False)` returns
-`(corrected, subtracted, surface, excluded)`:
-- the cell mask is grown with `binary_dilation(iterations=dilation)`;
-- the flat-field profile is the surface divided by its maximum.
-
-`get_inverted_mask(phase_image)` and `cell_free_bkg_estimation(masked_signal_image, step)` work as described in
-the code.
-
----
-
-## What changed in version 2
-
-Version 2 (2026) keeps the method and the interface of version 1 (2024).
-
-**Circular margin around cells.** Cells are excluded by Euclidean distance.
-
-**Segmentation masks.** `cell_masks` (e.g. Omnipose labels) excludes whole cells together with the Otsu mask of
-the phase image, which finds only the dark core of each cell (about 65 % of its pixels). Either mask can be
-used alone.
-
-**No more NaN images.** A tile without enough cell-free pixels is left out and filled in by normalised
-Gaussian smoothing.
-
-**Flat field normalised by the median.** The flat-field profile is normalised by its median instead of its
-maximum.
-
-**Camera offset.** `camera_offset` removes the camera's dark offset from the flat-field profile, because the
-offset doesn't scale with the excitation light. 
-
-**Noise estimate.** `return_info=True` returns the noise SD, from differences of neighbouring cell-free pixels.
-
-**Boolean masks throughout.** Cell-free pixels with value 0 are no longer dropped from the background.
-
-**Tile size.** The tiles no longer have to divide the image size.
-
-**Backward compatibility.** `flat_norm='max'` and `camera_offset=0` reproduce version 1, apart from the shape of
-the margin; with the same excluded pixels the result is identical. Speed is about the same (2.7 s against
-2.5 s per 2048 × 2048 image).
-
----
+`cell_free_bkg_estimation(masked_signal_image, step)` fills each tile with the median of its nonzero pixels, ignoring NaNs. Mark excluded pixels with zero when using this helper directly.
 
 ## Limitations
 
@@ -367,7 +233,7 @@ the margin; with the same excluded pixels the result is identical. Speed is abou
   in tight groups include some of their neighbours' light.
 - The surface follows only changes slower than about `smoothing_sigma`.
 - `get_inverted_mask` assumes cells are darker than the background in phase contrast, and that the phase image
-  is even enough for a single Otsu threshold. Otherwise, pass segmentation masks as `cell_masks`.
+  is even enough for a single Otsu threshold. Otherwise, pass a boolean segmentation mask as the `phase_mask` argument.
 - The flat-field correction assumes the background fluorescence scales with the excitation light (see
   [step 6](#6-flat-field-and-camera-offset)).
 
