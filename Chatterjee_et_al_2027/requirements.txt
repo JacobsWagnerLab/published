@@ -1,0 +1,11 @@
+# Environment in which these scripts were run (Python 3.10.20, Linux, CPU only)
+omnipose==1.1.4
+torch==2.14.1
+nd2==0.12.1
+numpy==2.2.6
+scipy==1.15.3
+pandas==2.3.3
+scikit-image==0.25.2
+tifffile==2025.5.10
+matplotlib==3.10.9
+pillow==12.3.0
